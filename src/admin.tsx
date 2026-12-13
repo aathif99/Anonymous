@@ -336,12 +336,30 @@ function Dashboard() {
   }, []);
   useEffect(() => {
     refresh();
-    const es = new EventSource("/api/events");
-    es.onmessage = refresh;
-    es.onerror = refresh;
+    let es: EventSource | undefined;
+    let poll: ReturnType<typeof setInterval> | undefined;
+    let stopped = false;
+    api("mode")
+      .then(({ poll: usePolling }) => {
+        if (stopped) return;
+        if (usePolling) {
+          poll = setInterval(() => {
+            if (!document.hidden) refresh();
+          }, 5000);
+          return;
+        }
+        es = new EventSource("/api/events");
+        es.onmessage = refresh;
+        es.onerror = refresh;
+      })
+      .catch(() => {
+        if (!stopped) poll = setInterval(refresh, 10000);
+      });
     const timer = setInterval(() => tick(Date.now()), 15000);
     return () => {
-      es.close();
+      stopped = true;
+      es?.close();
+      clearInterval(poll);
       clearInterval(timer);
     };
   }, [refresh]);

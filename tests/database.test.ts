@@ -14,7 +14,32 @@ test("migration, access controls, timestamps, filtering and pause", async () => 
         "",
       ),
     );
+    await pg.exec(
+      readFileSync("supabase/migrations/002_vercel.sql", "utf8").trim(),
+    );
+    for (const role of ["anon", "authenticated"]) {
+      await pg.exec("set role " + role);
+      for (const query of [
+        "select * from admin_sessions",
+        "select * from request_limits",
+        "select record_attempt('test',60)",
+      ])
+        await assert.rejects(pg.exec(query));
+    }
     await pg.exec("set role service_role");
+    await pg.exec(
+      "insert into admin_sessions values ('expired',gen_random_uuid(),now()-interval '1 hour')",
+    );
+    for (const expected of [1, 2])
+      assert.equal(
+        (await pg.query<any>("select record_attempt('test',60) as hits"))
+          .rows[0].hits,
+        expected,
+      );
+    assert.equal(
+      (await pg.query("select * from admin_sessions")).rows.length,
+      0,
+    );
     await pg.query("insert into messages(content) values ($1)", [
       "hello ".repeat(1000).trim(),
     ]);

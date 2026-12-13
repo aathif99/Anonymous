@@ -6,9 +6,10 @@
     "strict": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
     "jsx": "react-jsx",
     "skipLibCheck": true,
     "types": ["node", "vite/client"]
   },
-  "include": ["src", "server", "shared.ts", "tests", "vite.config.ts"]
+  "include": ["api", "src", "server", "shared.ts", "tests", "vite.config.ts"]
 }

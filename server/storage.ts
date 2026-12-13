@@ -1,3 +1,4 @@
+import { createHash, createHmac } from "node:crypto";
 import { localInbox } from "./local.ts";
 import { createClient } from "@supabase/supabase-js";
 
@@ -9,10 +10,11 @@ export function storage(
   demo: boolean,
   signal: () => void,
   localFile = ":memory:",
+  serverless = false,
 ) {
   const {
     SUPABASE_URL: url,
-    SUPABASE_SERVICE_ROLE_KEY: key,
+    SUPABASE_SECRET_KEY: key = process.env.SUPABASE_SERVICE_ROLE_KEY,
     ADMIN_USER_ID: admin,
   } = process.env;
   if (!demo && (!url || !key || !admin))
@@ -26,19 +28,68 @@ export function storage(
       },
     });
   const db = demo ? null : client();
-  db?.channel("private-inbox")
-    .on(
-      "postgres_changes",
-      { schema: "public", table: "settings", event: "UPDATE" },
-      signal,
-    )
-    .subscribe();
+  if (!serverless)
+    db?.channel("private-inbox")
+      .on(
+        "postgres_changes",
+        { schema: "public", table: "settings", event: "UPDATE" },
+        signal,
+      )
+      .subscribe();
   const local = demo ? localInbox(localFile) : null;
   function check<T>(r: { data: T; error: unknown }) {
     if (r.error) throw Error("Database error");
     return r.data!;
   }
+  const digest = (sid: string) =>
+    createHash("sha256").update(sid).digest("hex");
   return {
+    async remember(sid: string, expires: number) {
+      check(
+        await db!
+          .from("admin_sessions")
+          .insert({
+            digest: digest(sid),
+            admin_id: admin,
+            expires_at: new Date(expires).toISOString(),
+          }),
+      );
+    },
+    async authorized(sid: string) {
+      if (typeof sid !== "string" || !/^[0-9a-f]{64}$/.test(sid)) return false;
+      return !!check(
+        await db!
+          .from("admin_sessions")
+          .select("expires_at")
+          .eq("digest", digest(sid))
+          .eq("admin_id", admin!)
+          .gt("expires_at", new Date().toISOString())
+          .maybeSingle(),
+      );
+    },
+    async forget(sid?: string) {
+      const q = db!.from("admin_sessions").delete().eq("admin_id", admin!);
+      check(await (sid ? q.eq("digest", digest(sid)) : q));
+    },
+    async changeAdminPassword(password: string) {
+      const { error } = await db!.auth.admin.updateUserById(admin!, {
+        password,
+      });
+      return !error;
+    },
+    async attempt(ip: string, scope: string, seconds: number) {
+      const bucket = createHmac("sha256", key!)
+        .update(JSON.stringify([scope, ip]))
+        .digest("hex");
+      return Number(
+        check(
+          await db!.rpc("record_attempt", {
+            p_bucket: bucket,
+            p_seconds: seconds,
+          }),
+        ),
+      );
+    },
     async login(email: string, password: string, token?: string) {
       if (demo)
         return email === "demo@example.test" &&

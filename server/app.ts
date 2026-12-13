@@ -1,13 +1,13 @@
 import express from "express";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
-import { rateLimit } from "express-rate-limit";
+import { rateLimit, ipKeyGenerator } from "express-rate-limit";
 import { randomBytes } from "node:crypto";
 import { storage } from "./storage.ts";
 import { validate, unavailable } from "../shared.ts";
 const uuid =
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
-const limit = (max: number, windowMs: number) =>
+const memoryLimit = (max: number, windowMs: number) =>
   rateLimit({
     limit: max,
     windowMs,
@@ -15,7 +15,12 @@ const limit = (max: number, windowMs: number) =>
     legacyHeaders: false,
     message: { error: "Too many attempts. Please try again later." },
   });
-export function createApp(origin: string, demo = false, localFile?: string) {
+export function createApp(
+  origin: string,
+  demo = false,
+  localFile?: string,
+  serverless = false,
+) {
   if (
     demo &&
     (!process.env.DEMO_PASSWORD ||
@@ -30,14 +35,38 @@ export function createApp(origin: string, demo = false, localFile?: string) {
   if (!secure && !demo && !origin.startsWith("http://localhost:"))
     throw Error("HTTPS required");
   const listeners = new Set<() => void>();
-  const store = storage(demo, () => listeners.forEach((fn) => fn()), localFile);
+  const store = storage(
+    demo,
+    () => listeners.forEach((fn) => fn()),
+    localFile,
+    serverless,
+  );
+  const limit = (max: number, ms: number): express.RequestHandler =>
+    serverless
+      ? async (req, res, next) => {
+          const hits = await store.attempt(
+            ipKeyGenerator(req.ip || "unknown"),
+            max + "-" + ms,
+            ms / 1000,
+          );
+          if (hits > max)
+            return res
+              .status(429)
+              .json({ error: "Too many attempts. Please try again later." });
+          next();
+        }
+      : memoryLimit(max, ms);
   type Session = NonNullable<Awaited<ReturnType<typeof store.login>>>;
   const sessions = new Map<string, Session>();
-  setInterval(() => {
-    for (const [key, v] of sessions)
-      if (v.expires < Date.now()) sessions.delete(key);
-  }, 60000).unref();
-  app.set("trust proxy", Number(process.env.TRUST_PROXY_HOPS || 0));
+  if (!serverless)
+    setInterval(() => {
+      for (const [key, v] of sessions)
+        if (v.expires < Date.now()) sessions.delete(key);
+    }, 60000).unref();
+  app.set(
+    "trust proxy",
+    serverless ? 1 : Number(process.env.TRUST_PROXY_HOPS || 0),
+  );
   app.use(
     helmet({
       contentSecurityPolicy: {
@@ -67,6 +96,9 @@ export function createApp(origin: string, demo = false, localFile?: string) {
     express.json({ limit: "160kb" }),
     cookieParser(),
   );
+  api.get("/mode", (_, res) => {
+    res.json({ poll: serverless });
+  });
   api.get("/status", async (_, res) => {
     res.json({ enabled: (await store.settings()).enabled });
   });
@@ -123,7 +155,12 @@ export function createApp(origin: string, demo = false, localFile?: string) {
       return res.status(401).json({ error: "Invalid login details." });
     const id = randomBytes(32).toString("hex");
     sessions.delete(req.cookies.sid);
-    sessions.set(id, session);
+    if (serverless) {
+      await session.auth?.signOut({ scope: "local" });
+      if (typeof req.cookies.sid === "string" && req.cookies.sid)
+        await store.forget(req.cookies.sid);
+      await store.remember(id, session.expires);
+    } else sessions.set(id, session);
     res
       .cookie("sid", id, {
         secure,
@@ -136,7 +173,7 @@ export function createApp(origin: string, demo = false, localFile?: string) {
   });
   api.post("/recover", limit(3, 900000), async (req, res) => {
     if (typeof req.body?.email === "string")
-      void store.recover(req.body.email).catch(() => {});
+      await store.recover(req.body.email).catch(() => {});
     res.sendStatus(204);
   });
   async function passwordChange(
@@ -155,7 +192,8 @@ export function createApp(origin: string, demo = false, localFile?: string) {
       if (error) return false;
       await session.auth.signOut();
     } else process.env.DEMO_PASSWORD = password;
-    sessions.clear();
+    if (serverless) await store.forget();
+    else sessions.clear();
     return true;
   }
   api.post("/reset", attempts, async (req, res) => {
@@ -176,13 +214,30 @@ export function createApp(origin: string, demo = false, localFile?: string) {
       });
     res.sendStatus(204);
   });
-  api.use((req, res, next) => {
+  api.use(async (req, res, next) => {
+    if (serverless) {
+      if (!(await store.authorized(req.cookies.sid)))
+        return res.status(401).json({ error: "Sign in again." });
+      return next();
+    }
     const s = sessions.get(req.cookies.sid);
     if (!s || s.expires <= Date.now())
       return res.status(401).json({ error: "Sign in again." });
     next();
   });
   api.post("/password", async (req, res) => {
+    if (serverless) {
+      const password = req.body?.password;
+      if (
+        typeof password !== "string" ||
+        password.length < 12 ||
+        password.length > 128 ||
+        !(await store.changeAdminPassword(password))
+      )
+        return res.status(400).json({ error: "Choose a stronger password." });
+      await store.forget();
+      return res.clearCookie("sid", { path: "/api" }).sendStatus(204);
+    }
     if (
       !(await passwordChange(sessions.get(req.cookies.sid), req.body?.password))
     )
@@ -192,6 +247,7 @@ export function createApp(origin: string, demo = false, localFile?: string) {
     res.clearCookie("sid", { path: "/api" }).sendStatus(204);
   });
   api.post("/logout", async (req, res) => {
+    if (serverless) await store.forget(req.cookies.sid);
     const s = sessions.get(req.cookies.sid);
     sessions.delete(req.cookies.sid);
     res.clearCookie("sid", { path: "/api" }).sendStatus(204);
@@ -203,24 +259,28 @@ export function createApp(origin: string, demo = false, localFile?: string) {
       settings: await store.settings(),
     });
   });
-  api.get("/events", (req, res) => {
-    res.set({ "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" });
-    res.flushHeaders();
-    const push = () => {
-      const s = sessions.get(req.cookies.sid);
-      if (!s || s.expires <= Date.now()) res.end();
-      else res.write("data: refresh\n\n");
-    };
-    listeners.add(push);
-    push();
-    const timer = setInterval(push, 60000);
-    const heartbeat = setInterval(() => res.write(": keepalive\n\n"), 15000);
-    res.on("close", () => {
-      listeners.delete(push);
-      clearInterval(timer);
-      clearInterval(heartbeat);
+  if (!serverless)
+    api.get("/events", (req, res) => {
+      res.set({
+        "Content-Type": "text/event-stream",
+        "X-Accel-Buffering": "no",
+      });
+      res.flushHeaders();
+      const push = () => {
+        const s = sessions.get(req.cookies.sid);
+        if (!s || s.expires <= Date.now()) res.end();
+        else res.write("data: refresh\n\n");
+      };
+      listeners.add(push);
+      push();
+      const timer = setInterval(push, 60000);
+      const heartbeat = setInterval(() => res.write(": keepalive\n\n"), 15000);
+      res.on("close", () => {
+        listeners.delete(push);
+        clearInterval(timer);
+        clearInterval(heartbeat);
+      });
     });
-  });
   api.patch("/settings", async (req, res) => {
     const { enabled, blocked } = req.body ?? {};
     if (

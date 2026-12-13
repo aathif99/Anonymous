@@ -1,0 +1,5 @@
+.local-inbox/
+.env*
+test-results/
+node_modules/
+dist/

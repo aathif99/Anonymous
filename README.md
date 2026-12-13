@@ -15,7 +15,7 @@ Open [the public form](http://localhost:3187) and [admin login](http://localhost
 
 1. Create a dedicated Supabase project. In the SQL editor, run [001_inbox.sql](supabase/migrations/001_inbox.sql) once as the database owner. Keep the Data API enabled for public schema and the maximum response size at least 500 rows. The migration adds only the settings table to the [Realtime publication](https://supabase.com/docs/guides/realtime/postgres-changes). The inbox itself stays out of it.
 2. Under Authentication disable public sign-ups, anonymous sign-ins and unused providers. Keep email and password enabled. In Users, manually create and confirm Aathif's account using a verified email and a unique password of at least 12 characters. Copy the user's UUID. Only that UUID is accepted by Express. Do not add other accounts.
-3. Copy `.env.example` to `.env` (PowerShell `Copy-Item .env.example .env`). Set SUPABASE_URL to your project URL, SUPABASE_SERVICE_ROLE_KEY to the server-side service_role JWT, and ADMIN_USER_ID to that UUID. Keep the key in server secrets. Never prefix it with VITE_, include it in client code or commit it. Leave ORIGIN as http://localhost:3187 for local testing. Use exactly that browser origin with no trailing slash in the variable.
+3. Copy `.env.example` to `.env` (PowerShell `Copy-Item .env.example .env`). Set SUPABASE_URL to your project URL, SUPABASE_SECRET_KEY to the server-side sb_secret_ key, and ADMIN_USER_ID to that UUID. Keep the key in server secrets. Never prefix it with VITE_, include it in client code or commit it. Leave ORIGIN as http://localhost:3187 for local testing. Use exactly that browser origin with no trailing slash in the variable.
 4. Set Authentication Site URL to the same origin. Configure SMTP for your deployment and set the [Reset password template](https://supabase.com/docs/guides/auth/auth-email-templates) to include the following link. It passes the token hash in a fragment to the React form. Express verifies it on submission. Disable email link rewriting. Use a separate Supabase project for development.
 
 ```html
@@ -24,7 +24,15 @@ Open [the public form](http://localhost:3187) and [admin login](http://localhost
 
 5. Run `npm run dev`. This builds the client and watches the server. Run `npm run build` again after changing frontend files. Visit /admin/login and test Forgot password with the administrator email. Reset links are single-use. Sessions expire after at most 50 minutes and never outlive the initial Supabase token.
 
-## Deployment
+## Vercel deployment
+
+Apply [002_vercel.sql](supabase/migrations/002_vercel.sql) once after 001. This adds server-only session digests and temporary rate counters keyed by a one-way digest. Expired entries are removed on the next rate-limited request. No raw IP address is stored in these tables.
+
+Import the private GitHub repo in Vercel as Vite with Node 24. Set SUPABASE_URL, SUPABASE_SECRET_KEY (sensitive), and ADMIN_USER_ID in Production only. The function defaults to the Vercel production domain. Set ORIGIN explicitly for a custom domain. Use HTTPS with no trailing slash. Do not set PORT or DEMO_PASSWORD. Configure the reset email and Site URL above. Test /api/status, /admin/login, a submission in another window and logout on the production domain before sharing.
+
+Vercel uses api/index.ts, database-backed sessions and five-second refreshes while the dashboard is visible. A password change through this site revokes all its sessions. After an external account change, revoke sessions by deleting rows from admin_sessions. Local SQLite messages are separate. Keep the project private and do not upload local database files. The following single-server notes apply only to traditional Node hosting.
+
+## Single-server deployment
 
 Use one continuously running Node 24 web service that supports streaming responses and outbound WebSockets. From a clean checkout install with `npm ci --include=dev`, build with `npm run build` and start with `npm start`. Keep server/, shared.ts, package files, runtime dependencies and dist/ together. Only dist/ is public. The host can supply PORT.
 
